@@ -1,0 +1,33 @@
+{
+ "bett": {"klang": "musikbett/bett_loop", "lautstaerke": 0.15},
+ "cues": [
+  {"klang": "hotel/aufzug", "t": 0.05, "pegel": -20},
+  {"klang": "pro_pop_in/round", "wort": "Spiegel", "n": 1},
+  {"klang": "pro_shimmer/m2", "wort": "anschaust"},
+  {"klang": "riser/rush", "wort": "Fahrt", "ausrichtung": "start", "laenge": 1.2, "pegel": -23},
+  {"klang": "ui_pop/wide", "wort": "kürzer"},
+  {"klang": "whoosh_big/swell", "wort": "Man", "versatz": -0.4, "pegel": -21},
+  {"klang": "riser/build", "wort": "Häuser", "ausrichtung": "start", "laenge": 1.6, "pegel": -24},
+  {"klang": "pop/2", "wort": "beschwerten", "pegel": -22},
+  {"klang": "pop/3", "wort": "langsam", "pegel": -22},
+  {"klang": "hotel/muenze", "wort": "teuer", "pegel": -20},
+  {"klang": "hotel/klingel", "wort": "Idee", "pegel": -18},
+  {"klang": "mallet/up4", "wort": "Spiegel", "n": 2},
+  {"klang": "whoosh_fast/whip", "wort": "Und", "ab": 19.8, "versatz": -0.2},
+  {"klang": "ui_pop/soft", "wort": "klappt"},
+  {"klang": "click/soft", "wort": "Wartezeit"},
+  {"klang": "pro_typing_run/tick", "wort": "beschäftigt", "n": 1, "pegel": -26},
+  {"klang": "reverse_swell/short", "wort": "liebsten", "pegel": -22},
+  {"klang": "pro_pop_in/round", "wort": "selbst", "n": 2},
+  {"klang": "whoosh_big/swell", "wort": "Der", "ab": 31.8, "versatz": -0.4, "pegel": -21},
+  {"klang": "ui_pop/wide", "wort": "größer"},
+  {"klang": "pro_shimmer/m1", "wort": "beruhigen"},
+  {"klang": "whoosh_fast/whip", "wort": "Rollstuhlfahrer", "versatz": -0.25},
+  {"klang": "ui_pop/soft", "wort": "hinter", "n": 1},
+  {"klang": "pro_pop_in/deep", "wort": "wer"},
+  {"klang": "whoosh_big/swell", "wort": "Also", "versatz": -0.3, "pegel": -21},
+  {"klang": "pro_shimmer/m3", "wort": "schaust"},
+  {"klang": "cut_hit/kick", "wort": "ertappt", "pegel": -18},
+  {"klang": "logo_sting/soft_bloom", "wort": "alle", "pegel": -20}
+ ]
+}
