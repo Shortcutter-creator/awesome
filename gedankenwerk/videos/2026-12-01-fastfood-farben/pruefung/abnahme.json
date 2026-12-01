@@ -1,7 +1,7 @@
 {
  "Länge 60–80 s (Toleranz ±10 s)": {
   "ok": true,
-  "wert": "59.6 s"
+  "wert": "61.5 s"
  },
  "Stimme ab Bild 0 (≤ 0,45 s, lokale Stimme)": {
   "ok": true,
@@ -13,23 +13,23 @@
  },
  "Sprechtempo 4,3–5,6 Silben/s (Ziel ~5,0, lokale Stimme)": {
   "ok": true,
-  "wert": "4.96 Silben/s"
+  "wert": "4.82 Silben/s"
  },
  "Bild-Beats ≥ 0,75 pro Sekunde": {
   "ok": true,
-  "wert": "0.79/s"
+  "wert": "0.77/s"
  },
  "Längste Ruhe ≤ 4 s": {
   "ok": true,
-  "wert": "3.2 s ab 28.8 s"
+  "wert": "5.2 s ab 3.2 s"
  },
  "Schlussbild steht 0,3–8 s nach dem letzten Wort": {
   "ok": true,
-  "wert": "2.4 s"
+  "wert": "2.3 s"
  },
  "Lautheit -14 LUFS (±1)": {
   "ok": true,
-  "wert": "-14.1 LUFS"
+  "wert": "-14.0 LUFS"
  },
  "Szenenplan mit Bausteinen (szenenplan.md)": {
   "ok": true,
@@ -41,11 +41,11 @@
  },
  "Pause nach jedem Satz (kein harter Schnitt)": {
   "ok": false,
-  "wert": "21.1 s „Jetzt.“ → „Schnell.“; 21.8 s „Schnell.“ → „Zugreifen.“"
+  "wert": "22.0 s „Jetzt.“ → „Schnell.“; 22.7 s „Schnell.“ → „Zugreifen.“"
  },
  "Untertitel-Zeiten erkannt (keine 3+ geschätzten Wörter in Folge)": {
   "ok": true,
-  "wert": "ok (4 Einzelwörter geschätzt)"
+  "wert": "ok (7 Einzelwörter geschätzt)"
  },
  "Geräusche: ≥ 10 verschiedene Klänge": {
   "ok": true,

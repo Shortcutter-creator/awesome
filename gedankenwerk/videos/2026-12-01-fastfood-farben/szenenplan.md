@@ -2,6 +2,9 @@
 
 Skript des Nutzers, ca. 59 s. Stimme: Klon „reel“ aus der angehängten Aufnahme (ganze 20 s als Referenz, mit leiser
 Musik darunter), neutral und klar; fünf Sätze aus mehreren Varianten nach Ähnlichkeit zur Originalaufnahme ausgewählt.
+Markennamen englisch: Markenzeile per Lautschrift („Mäck-Donnelds, Börger King, Kay-Eff-Ssie, Pizza Hatt“);
+„Starbucks“ und „Subway“ im englischen Modus gesprochen und vor den deutschen Satzrest gesetzt (deutscher Modus sagt sonst „Schtarbucks“, „Suupwee“);
+McDonald's im Europa-Satz klang bereits passend. Geprüft mit Lautschrift-Erkennung (wav2vec2-espeak).
 Änderungen: „erzeugt Aufregung“ → „wirkt aufregend“, „Sale-Schilder“ → „Rabattschilder“ (Aussprache). Keine Untertitel, kein Outro.
 Bausteine: `bausteine/farben/teile.tsx` – Markenschilder (nur Namen in Markenfarben, keine Logo-Nachbauten), Farbkleckse,
 Sale-Schild, Stoppschild, Burger-Box, Nacht-Autobahn mit Leuchtschild, blauer Burger, Auto mit Blinker.
