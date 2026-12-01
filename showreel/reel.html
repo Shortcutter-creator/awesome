@@ -1,0 +1,1174 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>CLAUDE Reel</title>
+<style>
+@font-face{font-family:Geist;src:url(fonts/Geist-Variable.woff2) format("woff2");font-weight:100 900;}
+html,body{margin:0;background:#07080A;overflow:hidden}
+canvas{display:block}
+</style></head>
+<body><canvas id="c" width="1920" height="1080"></canvas>
+<script>
+"use strict";
+const W = 1920, H = 1080, CX = 960, CY = 540, DUR = 30;
+const COL = { paper: '#EDE6D5', blue: '#1B3ED2', cyan: '#45F0DD', black: '#07080A', graph: '#16161A', white: '#FFFFFF' };
+const PI = Math.PI, TAU = 2 * PI, D2R = PI / 180;
+
+// ---------------------------------------------------------------- timing
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const L = (a, b, u) => a + (b - a) * u;
+const lin = (t, a, b) => clamp((t - a) / (b - a));
+const spring = (t, t0, w = 24) => { const d = t - t0; return d <= 0 ? 0 : 1 - (1 + w * d) * Math.exp(-w * d); };
+const S = (t, beat, w = 24) => spring(t, beat - 0.05, w);       // starts 0.05 s early, lands on the beat
+const eIn = x => x <= 0 ? 0 : x >= 1 ? 1 : (Math.pow(2, 10 * (x - 1)) - 1 / 1024) / (1 - 1 / 1024);
+const eOut = x => 1 - eIn(1 - x);
+const eIO = x => x < 0.5 ? eIn(2 * x) / 2 : 1 - eIn(2 - 2 * x) / 2;
+const rnd = n => { const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+const P2 = (a, b, u) => [L(a[0], b[0], u), L(a[1], b[1], u)];
+
+// ---------------------------------------------------------------- canvases
+const main = document.getElementById('c').getContext('2d');
+function mk(w = W, h = H) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+const LAYER = { paper: mk(), blue: mk(), holo: mk() };
+const PENC = mk(), TMP = mk(), MEAS = mk(10, 10);
+const pg = PENC.getContext('2d'), tg = TMP.getContext('2d'), M = MEAS.getContext('2d');
+let PAPER, TOOTH;
+
+function buildPaper() {
+  PAPER = mk(); const g = PAPER.getContext('2d');
+  const img = g.createImageData(W, H), d = img.data;
+  let s = 1;
+  const r = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  for (let i = 0; i < W * H; i++) {
+    const n = (r() - 0.5) * 9;
+    d[i * 4] = 237 + n; d[i * 4 + 1] = 230 + n; d[i * 4 + 2] = 213 + n * 0.9; d[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  // fine drawn fibres
+  g.lineWidth = 0.6;
+  for (let i = 0; i < 2600; i++) {
+    const x = r() * W, y = r() * H, a = r() * TAU, l = 4 + r() * 14;
+    g.strokeStyle = r() < 0.5 ? 'rgba(120,105,80,0.10)' : 'rgba(255,252,240,0.35)';
+    g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(a) * l * 0.5 + r() * 3, y + Math.sin(a) * l * 0.5 + r() * 3, x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke();
+  }
+  TOOTH = mk(); const tgx = TOOTH.getContext('2d');
+  const ti = tgx.createImageData(W, H), td = ti.data;
+  for (let i = 0; i < W * H; i++) {
+    const v = r();
+    td[i * 4 + 3] = v < 0.30 ? 140 + v * 380 : (v < 0.42 ? 60 : 0);
+  }
+  tgx.putImageData(ti, 0, 0);
+}
+
+// ---------------------------------------------------------------- geometry helpers
+function resample(pts, step, closed) {
+  const P = closed ? pts.concat([pts[0]]) : pts;
+  const out = [P[0]]; let acc = 0;
+  for (let i = 1; i < P.length; i++) {
+    const a = P[i - 1], b = P[i];
+    const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
+    if (l < 1e-6) continue;
+    let pos = step - acc;
+    while (pos < l) { out.push([a[0] + dx * pos / l, a[1] + dy * pos / l]); pos += step; }
+    acc = l - (pos - step);
+  }
+  out.push(P[P.length - 1]);
+  return out;
+}
+function polyLen(pts) { let s = 0; for (let i = 1; i < pts.length; i++) s += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); return s; }
+function partial(pts, u) { // first fraction u of a polyline
+  if (u >= 1) return pts; if (u <= 0) return [pts[0]];
+  const tot = polyLen(pts) * u; let s = 0; const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (s + l >= tot) { out.push(P2(pts[i - 1], pts[i], (tot - s) / l)); return out; }
+    s += l; out.push(pts[i]);
+  }
+  return out;
+}
+function rrect(x, y, w, h, r, n = 5) {
+  r = Math.min(r, w / 2, h / 2); const out = [];
+  const cs = [[x + w - r, y + r, -90], [x + w - r, y + h - r, 0], [x + r, y + h - r, 90], [x + r, y + r, 180]];
+  for (const [cx, cy, a0] of cs) for (let i = 0; i <= n; i++) { const a = (a0 + 90 * i / n) * D2R; out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); }
+  return out;
+}
+function rect(x0, y0, x1, y1) { return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]; }
+function circ(cx, cy, r, n = 96, a0 = -90) { const o = []; for (let i = 0; i < n; i++) { const a = (a0 + 360 * i / n) * D2R; o.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); } return o; }
+function ell(cx, cy, rx, ry, n = 96, rot = 0) { const o = []; const c = Math.cos(rot), s = Math.sin(rot); for (let i = 0; i < n; i++) { const a = TAU * i / n; const x = rx * Math.cos(a), y = ry * Math.sin(a); o.push([cx + x * c - y * s, cy + x * s + y * c]); } return o; }
+function xform(pts, tx, ty, sc = 1, rot = 0) { const c = Math.cos(rot), s = Math.sin(rot); return pts.map(([x, y]) => [tx + (x * c - y * s) * sc, ty + (x * s + y * c) * sc]); }
+function hexPts(cx, cy, R, rot = -90) { const o = []; for (let i = 0; i < 6; i++) { const a = (rot + 60 * i) * D2R; o.push([cx + R * Math.cos(a), cy + R * Math.sin(a)]); } return o; }
+function clipHalfX(poly, xf) { // keep x < xf
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    const ain = a[0] < xf, bin = b[0] < xf;
+    if (ain) out.push(a);
+    if (ain !== bin) { const u = (xf - a[0]) / (b[0] - a[0]); out.push([xf, a[1] + (b[1] - a[1]) * u]); }
+  }
+  return out;
+}
+function area(p) { let s = 0; for (let i = 0; i < p.length; i++) { const a = p[i], b = p[(i + 1) % p.length]; s += a[0] * b[1] - b[0] * a[1]; } return s / 2; }
+function bezier(p0, p1, p2, p3, u) { const v = 1 - u; return [v * v * v * p0[0] + 3 * v * v * u * p1[0] + 3 * v * u * u * p2[0] + u * u * u * p3[0], v * v * v * p0[1] + 3 * v * v * u * p1[1] + 3 * v * u * u * p2[1] + u * u * u * p3[1]]; }
+
+// scan segments of polygon(s) along direction ang; lines on a global grid so they never swim
+function hatchSegs(polys, ang, gap) {
+  const c = Math.cos(ang), s = Math.sin(ang);
+  const R = polys.map(P => P.map(([x, y]) => [x * c + y * s, -x * s + y * c]));
+  let vmin = 1e9, vmax = -1e9;
+  for (const P of R) for (const p of P) { vmin = Math.min(vmin, p[1]); vmax = Math.max(vmax, p[1]); }
+  const segs = [];
+  for (let v = Math.ceil(vmin / gap) * gap + gap * 0.5; v <= vmax; v += gap) {
+    const xs = [];
+    for (const P of R) for (let i = 0; i < P.length; i++) {
+      const a = P[i], b = P[(i + 1) % P.length];
+      if ((a[1] <= v && b[1] > v) || (b[1] <= v && a[1] > v)) xs.push(a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+    }
+    xs.sort((p, q) => p - q);
+    for (let i = 0; i + 1 < xs.length; i += 2) {
+      const u0 = xs[i], u1 = xs[i + 1];
+      segs.push([[u0 * c - v * s, u0 * s + v * c], [u1 * c - v * s, u1 * s + v * c], v]);
+    }
+  }
+  return segs;
+}
+
+// ---------------------------------------------------------------- text
+const fontStr = (size, weight) => `${weight} ${size}px Geist`;
+function measure(str, size, weight, track = 0) { M.font = fontStr(size, weight); M.letterSpacing = (track * size) + 'px'; return M.measureText(str).width; }
+let CAPR = 0.72;
+function fitWord(word, maxW, maxCap) {
+  let size = 100 * maxW / measure(word, 100, 900);
+  if (maxCap) size = Math.min(size, maxCap / CAPR);
+  const w = measure(word, size, 900);
+  const xs = []; for (let i = 0; i < word.length; i++) {
+    const a = measure(word.slice(0, i), size, 900), b = measure(word.slice(0, i + 1), size, 900);
+    xs.push(a + (b - a) / 2 - w / 2);   // letter centre offsets from word centre
+  }
+  return { word, size, w, cap: CAPR * size, xs };
+}
+
+// ---------------------------------------------------------------- inks
+let SEED = 0, SID = 0;
+function pencilStroke(g, pts, closed, width, color, alpha, amp, dash) {
+  const id = ++SID;
+  const R = resample(pts, 5, closed);
+  if (R.length < 2) return;
+  const p1 = rnd(id * 7.13 + SEED * 13.7) * TAU, p2 = rnd(id * 3.71 + SEED * 5.3) * TAU, p3 = rnd(id * 1.9 + SEED * 2.1) * TAU;
+  g.beginPath();
+  let s = 0;
+  for (let i = 0; i < R.length; i++) {
+    const a = R[Math.max(0, i - 1)], b = R[Math.min(R.length - 1, i + 1)];
+    let nx = -(b[1] - a[1]), ny = b[0] - a[0]; const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+    if (i > 0) s += Math.hypot(R[i][0] - R[i - 1][0], R[i][1] - R[i - 1][1]);
+    const o = amp * (Math.sin(s * 0.011 + p1) + 0.6 * Math.sin(s * 0.037 + p2) + 0.35 * Math.sin(s * 0.13 + p3));
+    const x = R[i][0] + nx * o, y = R[i][1] + ny * o;
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  g.strokeStyle = color; g.globalAlpha = alpha; g.lineWidth = width;
+  g.setLineDash(dash || []); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+}
+
+class Ink {
+  constructor(kind) {
+    this.kind = kind;
+    this.main = kind === 'paper' ? COL.graph : kind === 'blue' ? COL.white : COL.cyan;
+    this.acc = kind === 'paper' ? COL.blue : kind === 'blue' ? COL.cyan : COL.white;
+  }
+  col(o) { return o && o.acc ? this.acc : this.main; }
+  line(pts, o = {}) {
+    if (!pts || pts.length < 2) return;
+    const g = this.g, closed = !!o.closed, k = this.kind;
+    let w = o.w || (k === 'paper' ? 2.8 : k === 'blue' ? 3.5 : 4);
+    if (o.hidden) w *= 0.55;
+    const col = this.col(o);
+    if (k === 'paper') {
+      const dash = o.hidden ? [12, 9] : null;
+      pencilStroke(g, pts, closed, w, col, 0.9 * (o.a ?? 1), 0.9, dash);
+      pencilStroke(g, pts, closed, w * 0.5, col, 0.4 * (o.a ?? 1), 1.9, dash);
+      return;
+    }
+    g.lineJoin = 'round'; g.lineCap = 'round';
+    g.setLineDash(o.hidden ? [12, 9] : []);
+    const path = () => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); if (closed) g.closePath(); };
+    g.globalAlpha = o.a ?? 1;
+    if (k === 'blue') { path(); g.strokeStyle = col; g.lineWidth = w; g.stroke(); }
+    else {
+      path(); g.strokeStyle = col; g.lineWidth = w; g.stroke();
+      if (!o.acc) { g.strokeStyle = COL.white; g.lineWidth = Math.max(1, w * 0.3); g.stroke(); }
+    }
+    g.globalAlpha = 1; g.setLineDash([]);
+  }
+  // fills ---------------------------------------------------------------
+  hatch(polys, o = {}) {
+    if (!polys.length || !polys[0] || polys[0].length < 3) return;
+    const k = this.kind, g = this.g, prog = o.prog ?? 1;
+    if (prog <= 0) return;
+    if (k === 'holo') return this.scan(polys, o);
+    const ang = (o.ang ?? 45) * D2R, gap = o.gap || (k === 'paper' ? 9 : 9);
+    const segs = hatchSegs(polys, ang, gap);
+    const n = segs.length * prog, nf = Math.floor(n);
+    const col = this.col(o);
+    for (let i = 0; i < Math.min(segs.length, nf + 1); i++) {
+      let [a, b] = segs[i];
+      if (i === nf) { const f = n - nf; if (f <= 0.02) break; b = P2(a, b, f); }
+      if (k === 'paper') {
+        pencilStroke(g, [a, b], false, o.w || 1.7, col, 0.85 * (o.a ?? 1), 0.7);
+        pencilStroke(g, [a, b], false, (o.w || 1.7) * 0.5, col, 0.35 * (o.a ?? 1), 1.4);
+      } else {
+        g.strokeStyle = col; g.lineWidth = o.w || 1.25; g.globalAlpha = o.a ?? 1;
+        g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); g.globalAlpha = 1;
+      }
+    }
+  }
+  scan(polys, o = {}) { // hologram fill: horizontal lines on an 8 px pitch, thickness follows light
+    const g = this.g, prog = o.prog ?? 1;
+    const segs = hatchSegs(polys, 0, 8);
+    g.fillStyle = this.col(o);
+    let ymin = 1e9, ymax = -1e9; for (const s of segs) { ymin = Math.min(ymin, s[0][1]); ymax = Math.max(ymax, s[0][1]); }
+    const ycut = L(ymin - 1, ymax + 1, prog);
+    for (const [a, b] of segs) {
+      const y = a[1]; if (y > ycut) continue;
+      const x0 = Math.min(a[0], b[0]), x1 = Math.max(a[0], b[0]);
+      if (o.litFn) {
+        for (let x = x0; x < x1; x += 6) {
+          const lit = clamp(o.litFn(x + 3, y)); const th = 0.6 + 5.4 * lit;
+          g.fillRect(x, y - th / 2, Math.min(6, x1 - x), th);
+        }
+      } else {
+        const lit = o.solid ? 1 : (o.lit ?? 0.5); const th = 0.6 + 5.4 * lit;
+        g.fillRect(x0, y - th / 2, x1 - x0, th);
+      }
+    }
+  }
+  solid(poly, o = {}) {
+    if (!poly || poly.length < 3) return;
+    if (this.kind === 'holo') return this.scan([poly], { ...o, solid: true });
+    const g = this.g; g.fillStyle = this.col(o); g.globalAlpha = this.kind === 'paper' ? 0.88 : 1;
+    g.beginPath(); poly.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.fill(); g.globalAlpha = 1;
+  }
+  // type ----------------------------------------------------------------
+  text(str, x, y, o = {}) {
+    const size = o.size || 24, weight = o.weight || 700, track = o.track ?? 0.2;
+    const g = this.g; g.font = fontStr(size, weight); g.letterSpacing = (track * size) + 'px';
+    const full = g.measureText(str).width - track * size;
+    let x0 = x; if (o.align === 'c') x0 = x - full / 2; else if (o.align === 'r') x0 = x - full;
+    const n = o.chars ?? str.length; if (n <= 0) return;
+    g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    g.fillStyle = this.col(o); g.globalAlpha = this.kind === 'paper' ? 0.92 : 1;
+    g.fillText(str.slice(0, n), x0, y); g.globalAlpha = 1; g.letterSpacing = '0px';
+  }
+  // big type: fill cut to the letter shapes + doubled outline. (ax, ay) = centre of baseline
+  big(str, ax, ay, size, o = {}) {
+    const sx = o.sx ?? 1, sy = o.sy ?? 1;
+    if (Math.abs(sy) < 0.004 || Math.abs(sx) < 0.004) return;
+    const k = this.kind, g = this.g;
+    const w = measure(str, size, 900), cap = CAPR * size;
+    const bx0 = Math.floor(ax - w / 2 * Math.abs(sx) - 14), bx1 = Math.ceil(ax + w / 2 * Math.abs(sx) + 14);
+    const by0 = Math.floor(ay - cap * sy - 14), by1 = Math.ceil(ay + size * 0.05 * sy + 14);
+    const box = rect(bx0, by0, bx1, by1);
+    const setT = (c) => { c.translate(ax, ay); c.scale(sx, sy); c.font = fontStr(size, 900); c.textAlign = 'center'; c.textBaseline = 'alphabetic'; c.letterSpacing = '0px'; };
+    // fill (masked)
+    const fp = o.prog ?? 1;
+    if (fp > 0) {
+      const cx0 = clamp(bx0, 0, W), cy0 = clamp(by0, 0, H), cw = clamp(bx1, 0, W) - cx0, ch = clamp(by1, 0, H) - cy0;
+      if (cw > 0 && ch > 0) {
+        tg.clearRect(cx0, cy0, cw, ch);
+        const keep = this.g; this.g = tg;
+        if (k === 'holo') this.scan([box], { acc: o.acc, lit: o.lit ?? 0.55, litFn: o.litFn });
+        else this.hatch([box], { acc: o.acc, gap: k === 'paper' ? 7.5 : 8, prog: fp, ang: 45, w: k === 'paper' ? 1.6 : 1.3 });
+        this.g = keep;
+        tg.save(); tg.globalCompositeOperation = 'destination-in';
+        tg.beginPath(); tg.rect(cx0, cy0, cw, ch); tg.clip();
+        tg.fillStyle = '#000'; setT(tg); tg.fillText(str, 0, 0); tg.restore();
+        g.save();
+        if (o.clip) { g.beginPath(); g.rect(o.clip[0], o.clip[1], o.clip[2] - o.clip[0], o.clip[3] - o.clip[1]); g.clip(); }
+        g.drawImage(TMP, cx0, cy0, cw, ch, cx0, cy0, cw, ch);
+        g.restore();
+      }
+    }
+    // outline
+    const ol = o.outline ?? 1; if (ol <= 0) return;
+    const comp = 1 / Math.max(0.35, Math.min(Math.abs(sx), Math.abs(sy)));
+    g.save();
+    if (o.clip) { g.beginPath(); g.rect(o.clip[0], o.clip[1], o.clip[2] - o.clip[0], o.clip[3] - o.clip[1]); g.clip(); }
+    const col = this.col(o);
+    const passes = k === 'paper'
+      ? [[2.4, 0.85 * ol, 0.7], [1.2, 0.4 * ol, -1.6]]
+      : k === 'blue' ? [[3, ol, 0]] : [[3.6, ol, 0], [1.1, ol, 0, COL.white]];
+    for (const [lw, al, off, c2] of passes) {
+      g.save();
+      const j = k === 'paper' ? Math.sin(SEED * 1.7 + off) * off : 0;
+      g.translate(j, k === 'paper' ? Math.cos(SEED * 2.3 + off) * off * 0.6 : 0);
+      setT(g); g.lineJoin = 'round';
+      g.strokeStyle = c2 && !o.acc ? c2 : col; g.globalAlpha = al; g.lineWidth = lw * comp;
+      g.strokeText(str, 0, 0); g.restore();
+    }
+    g.restore(); g.globalAlpha = 1;
+  }
+}
+const INK = { paper: new Ink('paper'), blue: new Ink('blue'), holo: new Ink('holo') };
+
+// ---------------------------------------------------------------- mascot
+function mascot(k, x, y, o = {}) {
+  const sc = o.sc ?? 2.0, run = o.run ?? 0, t = o.t ?? 0, lean = (o.lean ?? 0) * D2R;
+  if (sc <= 0.01) return;
+  const ph = t * TAU * 3;                       // 6 steps a second, pairs alternate
+  const liftA = run * Math.max(0, Math.sin(ph)) * 10, liftB = run * Math.max(0, -Math.sin(ph)) * 10;
+  const bob = run * Math.abs(Math.sin(ph)) * 3 + (o.bob || 0);
+  const T = pts => xform(pts, x, y, sc, lean);
+  const bodyTop = -87 - bob, bodyBot = -33 - bob;
+  const body = T(rrect(-38, bodyTop, 76, 54, 10));
+  const legs = [-31, -14, 3, 20].map((lx, i) => {
+    const lift = (i % 2 === 0) ? liftA : liftB;
+    return T(rect(lx, bodyBot - 2, lx + 11, -lift));
+  });
+  const armL = T(rrect(-62, -68 - bob, 24, 16, 6));
+  const aa = -(o.arm ?? 58) * D2R;
+  const ca = Math.cos(aa), sa = Math.sin(aa);
+  const sh = [38, -60 - bob];
+  const armPts = [[0, -8], [24, -8], [24, 8], [0, 8]].map(([u, v]) => [sh[0] + u * ca - v * sa, sh[1] + u * sa + v * ca]);
+  const tip = [sh[0] + 26 * ca, sh[1] + 26 * sa];
+  // pencil held across the hand
+  const pa = aa + 70 * D2R, pc = Math.cos(pa), ps = Math.sin(pa);
+  const pen = [[-22, -3], [26, -3], [36, 0], [26, 3], [-22, 3]].map(([u, v]) => [tip[0] + u * pc - v * ps, tip[1] + u * ps + v * pc]);
+  const eyes = [rrect(-18, -79 - bob, 8, 14, 4, 3), rrect(10, -79 - bob, 8, 14, 4, 3)].map(T);
+  // fills
+  if (k.kind === 'holo') { k.scan([body], { lit: 0.45 }); legs.forEach(l => k.scan([l], { lit: 0.25 })); }
+  else k.hatch([body], { acc: true, gap: 17, ang: 45, w: 1.5 });
+  // lines
+  k.line(body, { closed: true });
+  legs.forEach(l => k.line(l, { closed: true, w: k.kind === 'paper' ? 2.4 : 3 }));
+  k.line(armL, { closed: true, w: k.kind === 'paper' ? 2.4 : 3 });
+  k.line(T(armPts), { closed: true, w: k.kind === 'paper' ? 2.4 : 3 });
+  k.line(T(pen), { closed: true, w: 2.2 });
+  eyes.forEach(e => k.solid(e, { acc: k.kind !== 'paper' }));
+}
+
+// ---------------------------------------------------------------- 3D
+const DCAM = 1800;
+function rot3(p, yaw, pitch, roll = 0) {
+  let [x, y, z] = p;
+  let c = Math.cos(yaw), s = Math.sin(yaw); [x, z] = [x * c + z * s, -x * s + z * c];
+  c = Math.cos(pitch); s = Math.sin(pitch); [y, z] = [y * c - z * s, y * s + z * c];
+  if (roll) { c = Math.cos(roll); s = Math.sin(roll); [x, y] = [x * c - y * s, x * s + y * c]; }
+  return [x, y, z];
+}
+function proj(p, pp, cx = CX, cy = CY) { const s = 1 / (1 + pp * p[2] / DCAM); return [cx + p[0] * s, cy + p[1] * s]; }
+
+function cube(k, o) { // o: {a, yaw, pitch, pp, dz, cx, cy, hatch}
+  const h = o.a / 2, dz = o.dz ?? 1;
+  const V = []; for (const x of [-h, h]) for (const y of [-h, h]) for (const z of [-h, h]) V.push([x, y, z * dz]);
+  const R = V.map(p => rot3(p, o.yaw, o.pitch));
+  const P = R.map(p => proj(p, o.pp, o.cx, o.cy));
+  const idx = (x, y, z) => (x > 0 ? 4 : 0) + (y > 0 ? 2 : 0) + (z > 0 ? 1 : 0);
+  const faces = [ // corner order gives positive area when facing camera
+    [idx(-1, -1, -1), idx(1, -1, -1), idx(1, 1, -1), idx(-1, 1, -1)],   // front z-
+    [idx(1, -1, 1), idx(-1, -1, 1), idx(-1, 1, 1), idx(1, 1, 1)],       // back
+    [idx(-1, -1, 1), idx(1, -1, 1), idx(1, -1, -1), idx(-1, -1, -1)],   // top y-
+    [idx(-1, 1, -1), idx(1, 1, -1), idx(1, 1, 1), idx(-1, 1, 1)],       // bottom
+    [idx(-1, -1, 1), idx(-1, -1, -1), idx(-1, 1, -1), idx(-1, 1, 1)],   // left
+    [idx(1, -1, -1), idx(1, -1, 1), idx(1, 1, 1), idx(1, 1, -1)],       // right
+  ];
+  const vis = faces.map(f => area(f.map(i => P[i])) > 1e-3);
+  const edges = new Map();
+  faces.forEach((f, fi) => { for (let i = 0; i < 4; i++) { const a = f[i], b = f[(i + 1) % 4]; const key = Math.min(a, b) + '-' + Math.max(a, b); const e = edges.get(key) || { a, b, v: false }; e.v = e.v || vis[fi]; edges.set(key, e); } });
+  if (o.hatch && k.kind !== 'paper') {
+    faces.forEach((f, fi) => {
+      if (!vis[fi] || fi === 0 && o.noFront) return;
+      const n = [[0, 0, -1], [0, 0, 1], [0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0]][fi];
+      const nr = rot3(n, o.yaw, o.pitch);
+      const lit = clamp(-(nr[0] * -0.45 + nr[1] * -0.7 + nr[2] * -0.55));
+      const poly = f.map(i => P[i]);
+      if (k.kind === 'holo') k.scan([poly], { lit: 0.1 + 0.8 * lit, prog: o.hatch });
+      else if (lit < 0.85) k.hatch([poly], { gap: L(6, 16, lit), prog: o.hatch, w: 1.1 });
+    });
+  }
+  for (const e of edges.values()) k.line([P[e.a], P[e.b]], { hidden: !e.v });
+  return P;
+}
+
+// ---------------------------------------------------------------- film constants (set after fonts load)
+let CL, B0, TOP0, RAIL0, WORDS;
+const BAR_NAMES = ['DRAFT', 'TYPE', 'CURVE', 'MORPH', 'TILE', 'SOLID', 'GEAR', 'PANEL', 'DATA', 'LIGHT', 'WAVE', 'GLOBE', 'DRUM', 'FORM', 'END'];
+const HEIGHTS = [42, 30, 36, 44, 50, 46, 52, 62, 50, 56, 62, 72, 60, 66, 58, 76, 56, 62, 68, 74, 70, 78, 86, 94, 100, 93, 97, 90, 80, 50];
+const pad2 = n => String(n).padStart(2, '0');
+
+function init() {
+  M.font = fontStr(100, 900);
+  CAPR = M.measureText('H').actualBoundingBoxAscent / 100;
+  CL = fitWord('CLAUDE', 1500);
+  B0 = CY + CL.cap / 2; TOP0 = B0 - CL.cap; RAIL0 = TOP0 - 96;
+  WORDS = {
+    I: fitWord('INTRODUCING', 1220, 200), A: fitWord('A MOTION', 1220, 210),
+    D: fitWord('DESIGNER', 1220, 210), C: fitWord('CLAUDE', 1220, 220),
+  };
+  buildPaper();
+}
+
+// ---------------------------------------------------------------- scene pieces
+function corner(t, k) {
+  const bar = Math.min(15, Math.floor(t / 2) + 1), beat = Math.min(60, Math.floor(t * 2) + 1);
+  k.text(`FIG. ${pad2(bar)} — ${BAR_NAMES[bar - 1]}`, 150, 112, { size: 24, weight: 700, track: 0.2 });
+  k.text(`BEAT ${pad2(beat)} / 60`, 1770, 990, { size: 24, weight: 700, track: 0.2, align: 'r' });
+}
+function hline(k, x0, x1, y, o) { k.line([[x0, y], [x1, y]], o); }
+
+function smallLines(t, k, typed) { // typed: [intro, motion, creative] 0..1
+  k.text('INTRODUCING', CX, TOP0 - 34, { size: 26, weight: 700, track: 0.3, align: 'c', chars: Math.round(11 * typed[0]) });
+  k.text('A MOTION DESIGNER', CX, B0 + 66, { size: 26, weight: 700, track: 0.3, align: 'c', chars: Math.round(17 * typed[1]) });
+}
+
+// ---- Bar 1 + 15 share the title card
+function bar1(t, k) {
+  const un = 1 - lin(t, 0.0, 0.3);
+  smallLines(t, k, [un, un]);
+  // rail
+  let ry = RAIL0 + (B0 + 26 - RAIL0) * eIn(lin(t, 0.36, 0.5));
+  const u1 = S(t, 1.0, 22), u2 = S(t, 1.5, 20);
+  const yc = L(ry, CY, u1), rw = L(1620, 1320, u1), gap = 140 * u1 + 160 * u2;
+  const sy = clamp((B0 - ry) / CL.cap);
+  if (t < 0.55) k.big('CLAUDE', CX, B0, CL.size, { sy: Math.min(1, sy) });
+  railPair(k, yc, rw, gap);
+  if (t >= 0.95) ticks(t, k, yc - gap / 2, rw, 1.0, 0);
+  if (t >= 1.45) dimension(t, k, yc, gap, rw, S(t, 1.5, 30));
+  // mascot exits right, accelerating
+  const mx = 1560 + 900 * eIn(lin(t, 0.0, 0.62));
+  if (mx < 2150) {
+    const rn = clamp(t / 0.12); mascot(k, mx, ry, { t, run: rn, lean: 7 * rn });
+  }
+  k.text('CREATIVE DIRECTOR', 1560 - 150, ry - 16, { size: 24, weight: 700, track: 0.2, align: 'r', acc: true, chars: Math.round(17 * (1 - lin(t, 0, 0.26))) });
+}
+function railPair(k, yc, rw, gap) {
+  const x0 = CX - rw / 2, x1 = CX + rw / 2;
+  if (gap < 1.5) hline(k, x0, x1, yc);
+  else { hline(k, x0, x1, yc - gap / 2); hline(k, x0, x1, yc + gap / 2); }
+}
+function ticks(t, k, ytop, rw, tstart, retract) {
+  const x0 = CX - rw / 2;
+  for (let i = 0; i <= 40; i++) {
+    const g = S(t, tstart + i * 0.012, 40) * (1 - retract);
+    if (g < 0.01) continue;
+    const h = (i % 5 === 0 ? 24 : 12) * g, x = x0 + i * rw / 40;
+    k.line([[x, ytop], [x, ytop - h]], { acc: true, w: k.kind === 'paper' ? 2 : 2.4 });
+  }
+}
+function dimension(t, k, yc, gap, rw, grow) {
+  if (grow < 0.01) return;
+  const x = CX + rw / 2 + 56, hg = gap / 2 * grow;
+  k.line([[x, yc - hg], [x, yc + hg]], { acc: true, w: 2 });
+  for (const s of [-1, 1]) {
+    k.line([[x - 12, yc + s * hg], [x + 12, yc + s * hg]], { acc: true, w: 2 });
+    k.line([[x, yc + s * hg], [x - 6, yc + s * (hg - 12)]], { acc: true, w: 2 });
+    k.line([[x, yc + s * hg], [x + 6, yc + s * (hg - 12)]], { acc: true, w: 2 });
+  }
+  k.text(String(Math.round(gap)), x + 22, yc + 9, { size: 24, weight: 700, track: 0.14, acc: true, chars: grow > 0.3 ? 9 : 0 });
+}
+
+// ---- Bar 2
+function bar2Gap(t) {
+  let g = 300;
+  g = L(g, WORDS.I.cap + 70, S(t, 2.0, 22));
+  g = L(g, WORDS.A.cap + 70, S(t, 2.5, 22));
+  g = g * (1 - eIn(lin(t, 2.95, 3.05)));
+  g = L(g, WORDS.D.cap + 70, spring(t, 3.04, 20));
+  g = L(g, WORDS.C.cap + 70, S(t, 3.5, 22));
+  g = g * (1 - eIn(lin(t, 3.9, 4.0)));
+  return g;
+}
+function bar2(t, k) {
+  const g = bar2Gap(t), rw = L(1320, 1476, S(t, 4.0, 26));
+  const top = CY - g / 2, bot = CY + g / 2, clip = [0, top + 2, W, bot - 2];
+  railPair(k, CY, rw, g);
+  ticks(t, k, top, 1320, 1.0, eIn(lin(t, 2.0, 2.2)));
+  dimension(t, k, CY, g, 1320, 1 - eIn(lin(t, 3.8, 3.95)));
+  const word = (Wd, f) => {
+    for (let j = 0; j < Wd.word.length; j++) {
+      if (Wd.word[j] === ' ') continue;
+      const r = f(j); if (!r) continue;
+      const sy = r.sy ?? 1;
+      k.big(Wd.word[j], CX + Wd.xs[j] + (r.dx || 0), CY + Wd.cap * sy / 2 + (r.dy || 0), Wd.size, { sy, clip, acc: r.acc });
+    }
+  };
+  if (t < 2.5) word(WORDS.I, j => ({ dy: (1 - S(t, 2.0 + j * 0.025, 26)) * (WORDS.I.cap + 90) - eIn(lin(t, 2.3, 2.47)) * (WORDS.I.cap + 140) }));
+  if (t >= 2.44 && t < 3.06) {
+    const dx = -1400 * (1 - eOut(lin(t, 2.45, 2.65)));
+    const sy = Math.min(1, g / (WORDS.A.cap + 70));
+    word(WORDS.A, () => ({ dx, sy: t > 2.9 ? sy : 1 }));
+  }
+  if (t >= 3.0 && t < 3.46) {
+    const sy = Math.min(1, g / (WORDS.D.cap + 70)), n = WORDS.D.word.length;
+    word(WORDS.D, j => ({ sy, dx: Math.sign(j - (n - 1) / 2) * eIn(lin(t, 3.26, 3.44)) * 1500 * (0.6 + Math.abs(j - (n - 1) / 2) / n) }));
+  }
+  if (t >= 3.42) {
+    const sy = Math.min(1, g / (WORDS.C.cap + 70));
+    word(WORDS.C, j => ({ acc: true, sy: t > 3.85 ? sy : 1, dy: -(1 - S(t, 3.5 + j * 0.05, 26)) * (WORDS.C.cap + 220) }));
+  }
+}
+
+// ---- Bar 3
+function bar3Lines(t) {
+  const Ew = L(1320, 1476, S(t, 4.0, 26));
+  const P0 = [CX - Ew / 2, CY], P3 = [CX + Ew / 2, CY];
+  const hl = 430 * S(t, 4.1, 22) * (1 - S(t, 5.0, 26));
+  const ang = 58 * D2R - 116 * D2R * S(t, 4.5, 22);
+  const v = [Math.cos(ang) * hl, -Math.sin(ang) * hl];
+  const P1 = [P0[0] + v[0], P0[1] + v[1]], P2 = [P3[0] - v[0], P3[1] - v[1]];
+  const fan = S(t, 4.5, 20), sm = S(t, 5.0, 18), ga = S(t, 5.5, 20);
+  const A = 92 * (1 - ga);
+  const lines = [];
+  for (let kk = -4; kk <= 4; kk++) {
+    if (kk !== 0 && (fan < 0.01 || ga > 0.995)) continue;
+    const off = kk * 45 * fan;
+    const pts = [];
+    for (let i = 0; i <= 120; i++) {
+      const u = i / 120;
+      const b = bezier(P0, [P1[0], P1[1] + off], [P2[0], P2[1] + off], P3, u);
+      const sx = L(P0[0], P3[0], u), syv = CY + A * Math.sin(TAU * 2.75 * u - TAU * 1.6 * t + kk * 0.42 * (1 - ga));
+      pts.push([L(b[0], sx, sm), L(b[1], syv, sm)]);
+    }
+    lines.push({ kk, pts });
+  }
+  return { lines, P0, P1, P2, P3, hl };
+}
+function bar3(t, k) {
+  const { lines, P0, P1, P2, P3, hl } = bar3Lines(t);
+  for (const l of lines) k.line(l.pts, { acc: l.kk !== 0, w: l.kk !== 0 ? (k.kind === 'paper' ? 2.2 : 2.6) : undefined });
+  if (hl > 2) {
+    for (const [a, b] of [[P0, P1], [P3, P2]]) {
+      k.line([a, b], { acc: true, w: 1.8 });
+      k.line(rect(a[0] - 8, a[1] - 8, a[0] + 8, a[1] + 8), { closed: true, acc: true, w: 2 });
+      k.line(circ(b[0], b[1], 8, 24), { closed: true, acc: true, w: 2 });
+    }
+    if (hl > 200) k.text('EASE', P1[0] + 22, P1[1] + (P1[1] < CY ? -14 : 34), { size: 24, weight: 800, track: 0.2, acc: true });
+  }
+}
+
+// ---- Bar 4 / 5 shapes
+const polyR = (phi, n, R, start) => { const seg = TAU / n; let l = ((phi - start) % seg + seg) % seg - seg / 2; return R * Math.cos(PI / n) / Math.cos(l); };
+function morphShape(t) {
+  const m1 = S(t, 6.5, 20), m2 = S(t, 7.0, 20), m3 = S(t, 7.5, 20);
+  const rot = (120 * m1 + 90 * m2 + 60 * m3) * D2R;
+  const pts = [];
+  for (let i = 0; i < 360; i++) {
+    const phi = (-90 + i) * D2R, q = phi - rot;
+    let r = 235;
+    r = L(r, polyR(q, 3, 300, -PI / 2), m1);
+    r = L(r, polyR(q, 4, 300, -PI / 4), m2);
+    r = L(r, polyR(q, 6, 270, -PI / 2), m3);
+    pts.push([CX + r * Math.cos(phi), CY + r * Math.sin(phi)]);
+  }
+  return pts;
+}
+function curl(t, Lh, ku, cx, cyBottom, R) { // straight line curling into a circle (length stays)
+  const pts = [], kap = ku / R, My = L(CY, cyBottom, ku);
+  for (let s = -Lh; s <= Lh + 0.01; s += 6) {
+    if (kap < 1e-7) pts.push([cx + s, My]);
+    else pts.push([cx + Math.sin(kap * s) / kap, My - (1 - Math.cos(kap * s)) / kap]);
+  }
+  return pts;
+}
+function bar4(t, k) {
+  if (t < 6.45) {
+    const ku = S(t, 6.05, 20);
+    k.line(curl(t, 738, ku, CX, CY + 235, 235));
+    return;
+  }
+  const P = morphShape(t);
+  k.hatch([P], { acc: true, prog: lin(t, 6.55, 7.35), gap: 10, ang: 45 });
+  k.hatch([P], { acc: true, prog: lin(t, 7.3, 7.95), gap: 10, ang: -45 });
+  k.line(P, { closed: true });
+}
+const HEX_R = 96, HEX_D = 90;
+const CELLS = (() => {
+  const c = [];
+  for (let q = -2; q <= 2; q++) for (let r = -2; r <= 2; r++) {
+    const s = -q - r; if (Math.abs(s) > 2) continue;
+    const ring = Math.max(Math.abs(q), Math.abs(r), Math.abs(s));
+    const x = CX + HEX_R * Math.sqrt(3) * (q + r / 2), y = CY + HEX_R * 1.5 * r;
+    c.push({ q, r, ring, x, y, a: Math.atan2(y - CY, x - CX) });
+  }
+  c.sort((p, q) => p.ring - q.ring || p.a - q.a);
+  c.forEach((cell, i) => cell.i = i);
+  return c;
+})();
+function honeyPos(t, cell) {
+  if (cell.ring === 0) return { x: CX, y: CY, R: L(270, HEX_D, S(t, 8.0, 22)) };
+  if (cell.ring === 1) { const u = S(t, 8.0, 22); return { x: L(CX, cell.x, u), y: L(CY, cell.y, u), R: HEX_D * Math.min(1, u * 3) }; }
+  const u = S(t, 8.5 + (cell.i - 7) * 0.018, 20);
+  const parent = CELLS.filter(c => c.ring === 1).sort((p, q) => Math.hypot(p.x - cell.x, p.y - cell.y) - Math.hypot(q.x - cell.x, q.y - cell.y))[0];
+  return { x: L(parent.x, cell.x, u), y: L(parent.y, cell.y, u), R: HEX_D * Math.min(1, u * 3) };
+}
+function bar5(t, k) {
+  const xf = 960 - 560 + 1120 * eIO(lin(t, 9.0, 9.45));
+  for (const cell of CELLS) {
+    const p = honeyPos(t, cell);
+    if (p.R < 1) continue;
+    const hx = hexPts(p.x, p.y, p.R);
+    if (k.kind === 'paper') {
+      if (cell.ring === 0) { k.hatch([hx], { acc: true, gap: 10, ang: 45 }); k.hatch([hx], { acc: true, gap: 10, ang: -45 }); }
+      if (t > 8.95) {
+        const dense = clipHalfX(hx, xf); if (dense.length > 2) k.hatch([dense], { acc: true, gap: 4, ang: 45, w: 1.5 });
+        const sol = clipHalfX(hx, xf - 70); if (sol.length > 2) k.solid(sol, { acc: true });
+      }
+    }
+    k.line(hx, { closed: true });
+  }
+}
+
+// ---- Bar 6
+const ISO_A = 270 / Math.sqrt(2 / 3);
+function bar6(t, k) {
+  if (t < 11.0) {
+    const dp = S(t, 10.0, 22), sl = S(t, 10.5, 20);
+    for (const cell of CELLS) {
+      if (cell.ring > 0 && sl > 0.9) continue;
+      const x = L(cell.x, CX, sl), y = L(cell.y, CY, sl), R = L(HEX_D, 270, sl);
+      const hx = hexPts(x, y, R);
+      k.line(hx, { closed: true });
+      if (dp > 0.01) {
+        for (const vi of [3, 5, 1]) k.line([[x, y], P2([x, y], hx[vi], dp)]);
+        for (const vi of [0, 2, 4]) k.line([[x, y], P2([x, y], hx[vi], dp)], { hidden: true });
+      }
+    }
+    return;
+  }
+  const s1 = S(t, 11.0, 16), s2 = S(t, 11.5, 18);
+  cube(k, { a: ISO_A, yaw: (45 + 90 * s1 - 45 * s2) * D2R, pitch: -35.264 * D2R * (1 - s2), pp: s1, cx: CX, cy: CY, hatch: lin(t, 11.0, 11.4) });
+}
+
+// ---- Bar 7 gears
+function gearR(phi, N, Rp, rot) {
+  const m = 2 * Rp / N, ra = Rp + m, rf = Rp - 1.25 * m, P = TAU / N;
+  const u = (((phi - rot) % P) + P) % P / P;
+  if (u < 0.2 || u >= 0.7) return rf;
+  if (u < 0.32) return L(rf, ra, (u - 0.2) / 0.12);
+  if (u < 0.58) return ra;
+  return L(ra, rf, (u - 0.58) / 0.12);
+}
+function gearPts(cx, cy, N, Rp, rot, sc = 1) {
+  const o = [], n = N * 40;
+  for (let i = 0; i < n; i++) { const phi = TAU * i / n; const r = gearR(phi, N, Rp, rot) * sc; o.push([cx + r * Math.cos(phi), cy + r * Math.sin(phi)]); }
+  return o;
+}
+function gearAngle(t) { let a = 0; for (let i = 0; i < 6; i++) a += 45 * D2R * spring(t, 12.25 + i * 0.25 - 0.05, 40); return a; }
+function drawGear(k, cx, cy, N, Rp, rot, sc, label) {
+  if (sc < 0.01) return;
+  const G = gearPts(cx, cy, N, Rp, rot, sc);
+  k.hatch([G, circ(cx, cy, 34 * sc, 40)], { gap: 13, w: 1.1 });
+  k.line(G, { closed: true });
+  k.line(circ(cx, cy, Rp * sc, 120), { closed: true, hidden: true });
+  k.line(circ(cx, cy, 34 * sc, 40), { closed: true });
+  k.line(circ(cx, cy, 13 * sc, 24), { closed: true });
+  const kr = rot; k.line(xform(rect(-5, -24, 5, -13), cx, cy, sc, kr), { closed: true, w: 2 });
+  if (sc > 0.6) k.text(label, cx, cy + 74 * sc, { size: 24, weight: 800, track: 0.2, align: 'c', acc: true });
+}
+function bar7(t, k) {
+  const a1 = gearAngle(t);
+  if (t < 12.1) { // flatten
+    cube(k, { a: ISO_A, yaw: 90 * D2R, pitch: 0, pp: 1, dz: 1 - S(t, 12.0, 30), cx: CX, cy: CY });
+    return;
+  }
+  let gm = S(t, 12.1, 20) * (1 - spring(t, 13.48, 24));
+  if (t >= 13.5 && gm < 0.02) {
+    const back = spring(t, 13.62, 22), a = L(ISO_A, 200, spring(t, 13.6, 20));
+    cube(k, { a, yaw: 90 * D2R, pitch: 0, pp: 1, dz: back, cx: CX, cy: CY });
+    return;
+  }
+  const hs = ISO_A / 2;
+  const sq = phi => { const q = phi - a1; return hs / Math.max(Math.abs(Math.cos(q)), Math.abs(Math.sin(q))); };
+  const pts = []; const n = 640;
+  for (let i = 0; i < n; i++) { const phi = TAU * i / n; const r = L(sq(phi), gearR(phi, 16, 208, a1), gm); pts.push([CX + r * Math.cos(phi), CY + r * Math.sin(phi)]); }
+  if (gm > 0.3) k.hatch([pts, circ(CX, CY, 34, 40)], { gap: 13, w: 1.1 });
+  k.line(pts, { closed: true });
+  if (gm > 0.05) {
+    k.line(circ(CX, CY, 208 * gm, 140), { closed: true, hidden: true });
+    k.line(circ(CX, CY, 34 * gm, 40), { closed: true });
+    k.line(circ(CX, CY, 13 * gm, 24), { closed: true });
+    if (gm > 0.6) k.text('16T', CX, CY + 76, { size: 24, weight: 800, track: 0.2, align: 'c', acc: true });
+  }
+  const ret = spring(t, 13.45, 26);
+  const mesh = (N2, Rp2, alphaDeg, appear) => {
+    const g2 = S(t, appear, 22) * (1 - ret); if (g2 < 0.01) return;
+    const al = alphaDeg * D2R, dist = (208 + Rp2) * g2;
+    const cx = CX + Math.cos(al) * dist, cy = CY + Math.sin(al) * dist;
+    const P1 = TAU / 16, Pn = TAU / N2;
+    const rot2 = al + PI - 0.95 * Pn - (16 / N2) * (a1 + 0.45 * P1 - al);
+    drawGear(k, cx, cy, N2, Rp2, rot2, g2, N2 + 'T');
+  };
+  mesh(10, 130, -45, 12.5);
+  mesh(12, 156, -135, 13.0);
+}
+
+// ---- Bar 8/9/10 dashboard
+const PANELS = { // x0,y0,x1,y1
+  header: [150, 140, 1770, 206], side: [150, 230, 430, 860], chart: [460, 230, 1440, 645],
+  tile1: [1470, 230, 1770, 428], tile2: [1470, 447, 1770, 645], time: [460, 670, 1770, 860],
+};
+function unfoldQuads(t) {
+  const u = S(t, 14.0, 16), s = 200, h = s / 2, b = (90 * (1 - u)) * D2R;
+  const cy = CY - h * u;
+  const cb = Math.cos(b), sb = Math.sin(b);
+  const P = (x, y, z) => proj([x, y, z], 1, CX, cy);
+  const face = f => [f(0, 0), f(1, 0), f(1, 1), f(0, 1)];
+  const F = {};
+  F.front = face((i, j) => P(L(-h, h, i), L(-h, h, j), 0));
+  F.top = face((i, j) => { const d = (1 - j) * s; return P(L(-h, h, i), -h - d * cb, d * sb); });
+  F.bottom = face((i, j) => { const d = j * s; return P(L(-h, h, i), h + d * cb, d * sb); });
+  F.left = face((i, j) => { const d = (1 - i) * s; return P(-h - d * cb, L(-h, h, j), d * sb); });
+  F.right = face((i, j) => { const d = i * s; return P(h + d * cb, L(-h, h, j), d * sb); });
+  F.back = face((i, j) => {
+    const E = [0, h + s * cb, s * sb], db = [0, cb, sb];
+    const g = b, dbk = [0, db[1] * Math.cos(g) - db[2] * Math.sin(g), db[1] * Math.sin(g) + db[2] * Math.cos(g)];
+    const d = j * s; return P(L(-h, h, i), E[1] + dbk[1] * d, E[2] + dbk[2] * d);
+  });
+  return F;
+}
+const PMAP = { top: 'header', left: 'side', front: 'chart', right: 'tile1', bottom: 'time', back: 'tile2' };
+function chartGeom(t) {
+  const c = PANELS.chart, ccx = (c[0] + c[2]) / 2, ccy = (c[1] + c[3]) / 2;
+  const rb = S(t, 16.5, 16);
+  const mv = S(t, 18.5, 18);
+  const rot = 36 * D2R * (S(t, 17.0, 24) + S(t, 17.5, 24) + S(t, 19.0, 24) + S(t, 19.5, 24));
+  const RR = L(110, 220, mv), cxx = L(ccx, CX, mv), cyy = L(ccy, CY, mv);
+  const pulse = t > 19.45 ? 1 + 0.3 * Math.exp(-9 * (t - 19.5)) * (t > 19.5 ? 1 : 0) : 1;
+  const un = S(t, 20.0, 16);
+  const bars = [];
+  for (let i = 0; i < 30; i++) {
+    const h = HEIGHTS[i] / 100;
+    // linear
+    const lx = c[0] + 30 + (i + 0.5) * (c[2] - c[0] - 60) / 30, ly = c[3] - 30;
+    let base = [lx, ly], ang = -PI / 2, len = h * 330 * S(t, 15.0 + i * 0.012, 22), wd = 18, sym = 0;
+    // ring
+    const th = -PI / 2 - (i + 0.5) * 12 * D2R + rot;
+    const rbase = [cxx + RR * Math.cos(th), cyy + RR * Math.sin(th)];
+    base = P2(base, rbase, rb);
+    let da = th - ang; while (da > PI) da -= TAU; while (da < -PI) da += TAU;
+    ang = ang + da * rb;
+    len = L(len, h * 90 * (RR / 110) * pulse, rb);
+    wd = L(18, 14 * Math.min(1.6, RR / 110), rb);
+    if (un > 0) { // unroll into a line (curvature relaxes, length stays)
+      const Lc = TAU * 220, s0 = (i + 0.5) / 30 * Lc - Lc / 2, kap = (1 - un) / 220;
+      const My = CY + 220 * (1 - un);
+      let px, py, nx, ny;
+      if (kap < 1e-7) { px = CX + s0; py = My; nx = 0; ny = 1; }
+      else { px = CX + Math.sin(kap * s0) / kap; py = My - (1 - Math.cos(kap * s0)) / kap; nx = Math.sin(kap * s0); ny = Math.cos(kap * s0); }
+      // undo accumulated rotation as it unrolls
+      const rr = rot * (1 - un) + 0, cr = Math.cos(rr), sr = Math.sin(rr);
+      const qx = px - CX, qy = py - CY;
+      const ux = CX + qx * cr - qy * sr, uy = CY + qx * sr + qy * cr;
+      const unx = nx * cr - ny * sr, uny = nx * sr + ny * cr;
+      base = [ux, uy]; ang = Math.atan2(uny, unx);
+      len = L(h * 90 * 2 * pulse, h * 300, un); wd = L(22, 26, un); sym = un;
+    }
+    bars.push({ i, h, base, ang, len, wd, sym });
+  }
+  return { bars, rb, RR, cxx, cyy, rot, un };
+}
+function barQuad(b, scale = 1) {
+  const dx = Math.cos(b.ang), dy = Math.sin(b.ang), nx = -dy, ny = dx, w = b.wd / 2;
+  const L0 = -b.len * scale * b.sym / 2, L1 = b.len * scale * (1 - b.sym / 2);
+  const p = (s, o) => [b.base[0] + dx * s + nx * o, b.base[1] + dy * s + ny * o];
+  return [p(L0, -w), p(L1, -w), p(L1, w), p(L0, w)];
+}
+function dashboard(t, k) {
+  const F = unfoldQuads(t);
+  const ret = eIn(lin(t, 18.45, 18.65));
+  const panelRect = (name) => {
+    const fname = Object.keys(PMAP).find(f => PMAP[f] === name);
+    const q = F[fname];
+    const idx = ['top', 'left', 'front', 'right', 'bottom', 'back'].indexOf(fname);
+    const u = S(t, 14.5 + idx * 0.03, 18);
+    const R = PANELS[name]; const tq = rect(R[0], R[1], R[2], R[3]);
+    let poly = q.map((p, i) => P2(p, tq[i], u));
+    if (name !== 'chart' || true) {
+      const cy = (R[1] + R[3]) / 2; const f = name === 'chart' ? ret : ret;
+      poly = poly.map(([x, y]) => [x, L(y, cy, f)]);
+    }
+    return { poly, u };
+  };
+  const fin = t >= 15.0 && ret < 0.98;
+  const cs = Math.floor(t);
+  for (const name of Object.keys(PANELS)) {
+    const { poly } = panelRect(name);
+    if (ret < 0.999) k.line(poly, { closed: true, a: 1 });
+  }
+  if (!fin && t < 15) return;
+  const R = PANELS, cA = 1 - ret;
+  if (cA <= 0.01) return;
+  // header
+  const hd = R.header, hy = (hd[1] + hd[3]) / 2 + 10;
+  k.text('CLAUDE — MOTION REEL', 182, hy, { size: 28, weight: 800, track: 0.14, chars: Math.round(20 * lin(t, 15.0, 15.3)) });
+  const swA = S(t, 15.05, 22);
+  if (swA > 0.05) {
+    const sx0 = 1260, sx1 = 1500, sy0 = 151, sy1 = 195, mid = 1380;
+    const ring = S(t, 16.5, 30);
+    const act = ring > 0.5 ? rect(mid, sy0, sx1, sy1) : rect(sx0, sy0, mid, sy1);
+    k.hatch([act], { gap: 5, w: 1.1, acc: true });
+    k.line(rect(sx0, sy0, sx1, sy1), { closed: true, w: 2.4 });
+    k.line([[mid, sy0], [mid, sy1]], { w: 2.4 });
+    k.text('BARS', (sx0 + mid) / 2, 182, { size: 24, weight: 800, track: 0.14, align: 'c' });
+    k.text('RING', (mid + sx1) / 2, 182, { size: 24, weight: 800, track: 0.14, align: 'c' });
+    k.text('LIGHT', 1540, 182, { size: 24, weight: 800, track: 0.14 });
+    const on = S(t, 18.0, 30);
+    k.line(rrect(1662, 154, 76, 38, 19), { closed: true, w: 2.4 });
+    const kx = L(1681, 1719, on);
+    k.solid(circ(kx, 173, 12, 28), { acc: on > 0.5 });
+  }
+  // sidebar counters
+  const cnt = eOut(lin(t, 15.45, 15.95));
+  const rows = [[120, 'BPM'], [60, 'BEATS'], [1800, 'FRAMES'], [0, 'CUTS']];
+  rows.forEach(([v, lab], i) => {
+    const a = S(t, 15.0 + i * 0.05, 22); if (a < 0.02) return;
+    const y = 320 + i * 150, str = String(Math.round(v * cnt));
+    const w = measure(str, 66, 900);
+    k.big(str, 182 + w / 2, y, 66, { sy: a });
+    k.text(lab, 184, y + 38, { size: 24, weight: 700, track: 0.2, acc: true });
+  });
+  // tiles
+  const bar = Math.floor(t / 2) + 1;
+  if (S(t, 15.1, 22) > 0.05) {
+    k.text('BAR', 1494, 270, { size: 24, weight: 700, track: 0.2, acc: true });
+    const nb = pad2(bar), w1 = measure(nb, 120, 900);
+    k.big(nb, 1620, 398, 120, { sy: S(t, 15.1, 22) });
+    k.text('FIG.', 1494, 489, { size: 24, weight: 700, track: 0.2, acc: true });
+    const nm = BAR_NAMES[bar - 1], fw = fitWord(nm, 250, 88);
+    k.big(nm, 1620, 606, fw.size, { sy: S(t, 15.15, 22) });
+  }
+  // timeline
+  const tl = R.time, ty = 765, tx0 = 535, tx1 = 1695, dx = (tx1 - tx0) / 14;
+  const tla = eOut(lin(t, 15.0, 15.35));
+  k.line([[tx0, ty], [L(tx0, tx1, tla), ty]], { w: 2.4 });
+  for (let i = 0; i < 15; i++) {
+    const a = S(t, 15.0 + i * 0.02, 26); if (a < 0.02) continue;
+    const x = tx0 + i * dx, d = 10 * a;
+    const dia = [[x, ty - d], [x + d, ty], [x, ty + d], [x - d, ty]];
+    if (t >= 16 && i < bar - 1) k.solid(dia, {}); else k.line(dia, { closed: true, w: 2.2 });
+    k.text(BAR_NAMES[i], x, i % 2 ? ty + 46 : ty - 30, { size: 24, weight: 700, track: 0.14, align: 'c', chars: Math.round(BAR_NAMES[i].length * lin(t, 15.05 + i * 0.015, 15.25 + i * 0.015)) });
+  }
+  if (t >= 15.95) {
+    const ph = S(t, 16.0, 26), x = tx0 + (t / 2) * dx;
+    const y0 = L(500, 690, ph);
+    k.line([[x, y0], [x, y0 + 155]], { acc: true, w: 3 });
+    k.solid([[x - 11, y0 - 14], [x + 11, y0 - 14], [x, y0]], { acc: true });
+  }
+}
+function chartBars(t, k, opts = {}) {
+  const G = chartGeom(t);
+  const cs = Math.floor(t);
+  const tops = [];
+  const fillSweep = lin(t, 19.0, 19.35);
+  const shrink = opts.shrink ?? 1;
+  for (const b of G.bars) {
+    if (b.len < 0.5) continue;
+    const q = barQuad(b, 1);
+    const qq = shrink < 1 ? (() => { const c = b.base; return q.map(p => [L(c[0], p[0], 1), L(c[1], p[1], 1)]); })() : q;
+    let wdq = qq;
+    if (shrink < 1) { const bb = { ...b, wd: b.wd * shrink }; wdq = barQuad(bb, 1); }
+    if (shrink < 0.02) continue;
+    if (k.kind === 'holo') {
+      const filled = (b.i / 30) < fillSweep || t >= 19.4;
+      if (filled) k.scan([wdq], { lit: 0.25 + 0.75 * b.h });
+      k.line(wdq, { closed: true, w: 2.4 });
+    } else {
+      if (t >= 16.0 && b.i === cs) k.solid(wdq, { acc: true });
+      else if (t >= 16.0 && b.i < cs) k.hatch([wdq], { gap: 5, w: 1.1 });
+      k.line(wdq, { closed: true, w: 2.2 });
+    }
+    const dx = Math.cos(b.ang), dy = Math.sin(b.ang);
+    tops.push([b.base[0] + dx * b.len * (1 - b.sym / 2), b.base[1] + dy * b.len * (1 - b.sym / 2)]);
+  }
+  // baseline
+  if (G.un < 0.01) {
+    const bl = [];
+    for (let i = 0; i <= 60; i++) {
+      const p = i / 60, c = PANELS.chart;
+      const lp = [L(c[0] + 30, c[2] - 30, p), c[3] - 30];
+      const th = -PI / 2 - p * TAU + G.rot;
+      const rp = [G.cxx + G.RR * Math.cos(th), G.cyy + G.RR * Math.sin(th)];
+      bl.push(P2(lp, rp, G.rb));
+    }
+    if (t >= 15.0) k.line(partial(bl, eOut(lin(t, 15.0, 15.3))), { w: 2.4, closed: G.rb > 0.995 });
+  }
+  // graph line across bar tops
+  if (t >= 16.0 && tops.length > 2 && G.un < 0.5) k.line(partial(tops, eOut(lin(t, 16.0, 16.4))), { acc: k.kind === 'blue', w: 2.6 });
+  return G;
+}
+function cursor(t, k) {
+  if (t < 15.95 || t > 18.75) return;
+  const ring = [1440, 175], light = [1700, 179], off = [2050, 1180];
+  let p = P2(off, ring, S(t, 16.0, 14));
+  p = P2(p, light, S(t, 17.5, 16));
+  p = P2(p, off, eIn(lin(t, 18.3, 18.7)));
+  let sc = 1;
+  for (const c of [16.5, 18.0]) sc -= 0.18 * Math.exp(-Math.pow((t - c) / 0.05, 2));
+  const arrow = [[0, 0], [0, 40], [10, 31], [17, 47], [24, 44], [17, 29], [30, 29]];
+  const A = xform(arrow, p[0], p[1], 1.4 * sc, 0);
+  k.solid(A, {}); k.line(A, { closed: true, acc: true, w: 2 });
+}
+
+// ---- Bar 11-15 hologram
+function globeView(t) {
+  const spin = 0.35 * t + 15 * D2R * [22.0, 22.5, 23.0, 23.5, 24.0, 24.5, 25.0, 25.5].reduce((s, b) => s + S(t, b, 26), 0);
+  const tiltZ = 23.4 * D2R * S(t, 22.5, 18);
+  const tiltX = -(20 + 15 * S(t, 25.5, 18)) * D2R;
+  return { spin, tiltZ, tiltX };
+}
+const GR = 260;
+function sph(phi, lam, v, morphDrum) {
+  // sphere point; morphDrum 0..1 to cylinder
+  const cs = [GR * Math.cos(phi) * Math.sin(lam), -GR * Math.sin(phi), GR * Math.cos(phi) * Math.cos(lam)];
+  const cy = [GR * Math.sin(lam), -170 * clamp(phi / (60 * D2R), -1, 1), GR * Math.cos(lam)];
+  let p = [L(cs[0], cy[0], morphDrum), L(cs[1], cy[1], morphDrum), L(cs[2], cy[2], morphDrum)];
+  // axial tilt (roll in image plane) then view tilt
+  let [x, y, z] = p;
+  const cr = Math.cos(v.tiltZ * (1 - morphDrum)), sr = Math.sin(v.tiltZ * (1 - morphDrum));
+  [x, y] = [x * cr - y * sr, x * sr + y * cr];
+  const c = Math.cos(v.tiltX), s = Math.sin(v.tiltX);
+  [y, z] = [y * c - z * s, y * s + z * c];
+  return [CX + x, CY + y, z];
+}
+function drawRuns(k, pts3, o = {}, closed = false) { // split by front/back (z<0 front)
+  const P = closed ? pts3.concat([pts3[0]]) : pts3;
+  let run = [], vis = null;
+  const flush = () => { if (run.length > 1) k.line(run, { ...o, hidden: !vis || o.hidden }); };
+  for (const p of P) {
+    const v = p[2] <= 0;
+    if (vis === null) vis = v;
+    if (v !== vis) { run.push([p[0], p[1]]); flush(); run = [[p[0], p[1]]]; vis = v; }
+    else run.push([p[0], p[1]]);
+  }
+  flush();
+}
+const LATS = [-60, -30, 0, 30, 60];
+function waveLines(t) {
+  const st = S(t, 21.0, 18), wp = S(t, 21.5, 16);
+  const v = globeView(t);
+  const lines = [];
+  LATS.forEach((latd, kk) => {
+    const k2 = kk - 2, pts = [];
+    for (let i = 0; i <= 140; i++) {
+      const u = i / 140, x = 222 + 1476 * u;
+      const hi = HEIGHTS[Math.min(29, Math.floor(u * 30))] / 100;
+      const env = L(hi * 170, 150, st) * (1 - wp);
+      const trav = Math.sin(TAU * 2.75 * u - TAU * 1.4 * t + k2 * 0.45);
+      const stand = Math.sin(TAU * 2.75 * u + k2 * 0.3) * Math.cos(TAU * 1.0 * (t - 21.0));
+      const y = CY + env * L(trav, stand, st);
+      const lam = -PI + TAU * u + v.spin;
+      const r = sph(latd * D2R, lam, v, 0);
+      pts.push([L(x, r[0], wp), L(y, r[1], wp), L(-1, r[2], wp)]);
+    }
+    lines.push(pts);
+  });
+  return lines;
+}
+function bar11(t, k) {
+  const sh = 1 - S(t, 20.5, 20);
+  if (sh > 0.02) chartBars(t, k, { shrink: sh });
+  if (t >= 20.45) {
+    const pr = eOut(lin(t, 20.45, 20.85)), wp = S(t, 21.5, 16);
+    const lines = waveLines(t);
+    if (wp < 0.3) {
+      const l0 = lines[2].map(p => [p[0], p[1]]);
+      const poly = l0.concat([[l0[l0.length - 1][0], CY], [l0[0][0], CY]]);
+      k.scan([poly], { litFn: (x, y) => Math.abs(y - CY) / 170, prog: pr });
+    }
+    lines.forEach((pts, i) => {
+      const p2 = partial(pts.map(p => [p[0], p[1]]), pr);
+      if (wp < 0.5) k.line(p2, { acc: i !== 2, w: i === 2 ? 4 : 2.6 });
+      else drawRuns(k, pts.slice(0, p2.length), { acc: i !== 2, w: i === 2 ? 4 : 2.6 });
+    });
+    if (S(t, 21.0, 18) > 0.3 && wp < 0.5) { // nodes of the standing wave
+      for (let n = 0; n <= 5; n++) { const u = n / 5.5; const x = 222 + 1476 * u; k.line(circ(x, CY, 7, 20), { closed: true, acc: true, w: 2 }); }
+    }
+  }
+}
+function globe(t, k, drumM = 0, alpha = 1) {
+  const v = globeView(t);
+  const fill = lin(t, 22.0, 22.45);
+  // lit scan fill of the sphere / drum
+  {
+    const sil = [];
+    const flash = drumFlash(t);
+    for (let i = 0; i < 120; i++) {
+      const a = TAU * i / 120;
+      const sx = Math.cos(a), sy = Math.sin(a);
+      const rS = [CX + GR * sx, CY + GR * sy];
+      const hT = 170 * Math.cos(v.tiltX), ryD = GR * Math.abs(Math.sin(v.tiltX));
+      const rD = [CX + GR * sx, CY + (sy < 0 ? -hT : hT) + ryD * sy];
+      sil.push(P2(rS, rD, drumM));
+    }
+    k.scan([sil], {
+      prog: fill, litFn: (x, y) => {
+        const dx = (x - CX) / GR, dy = (y - CY) / GR, r2 = dx * dx + dy * dy;
+        const dz = Math.sqrt(Math.max(0, 1 - Math.min(1, r2)));
+        const lit = Math.max(0, -0.45 * dx - 0.6 * dy + 0.66 * dz);
+        return L(0.08 + 0.85 * lit, 0.15 + 0.6 * flash, drumM);
+      }
+    });
+  }
+  const dp = eOut(lin(t, 22.0, 22.4));
+  LATS.forEach(latd => {
+    const pts = []; for (let i = 0; i < 120; i++) pts.push(sph(latd * D2R, TAU * i / 120 + v.spin, v, drumM));
+    drawRuns(k, pts, { acc: latd !== 0, w: latd === 0 ? 4 : 2.6 }, true);
+  });
+  if (dp > 0) for (let m = 0; m < 12; m++) {
+    const lam = m * 30 * D2R + v.spin, pts = [];
+    for (let i = 0; i <= 60; i++) pts.push(sph(L(-90, -90 + 180 * dp, i / 60) * D2R, lam, v, drumM));
+    drawRuns(k, pts, { w: 2.2 });
+  }
+}
+function drumFlash(t) { let f = 0; for (const b of [24.5, 25.0, 25.5, 26.0]) if (t >= b) f = Math.max(f, Math.exp(-9 * (t - b))); return f; }
+function bar12(t, k) {
+  globe(t, k, 0);
+  const v = globeView(t);
+  const ob = eOut(lin(t, 22.45, 22.85));
+  if (ob > 0) {
+    const pts = []; for (let i = 0; i < 140; i++) { const a = TAU * i / 140; pts.push([CX + 400 * Math.cos(a), CY + 95 * Math.sin(a), -Math.sin(a)]); }
+    const R = xform(pts.map(p => [p[0] - CX, p[1] - CY]), CX, CY, 1, -16 * D2R).map((p, i) => [p[0], p[1], pts[i][2] * (Math.abs(pts[i][1] - CY) < 1 ? 1 : 1)]);
+    drawRuns(k, partial(R, ob).map((p, i) => [p[0], p[1], R[i] ? R[i][2] : 0]), { acc: true, w: 2.6 });
+  }
+  const ma = S(t, 23.0, 22);
+  if (ma > 0.01) mascot(k, CX, CY - GR + 2, { sc: 2 * ma, t, run: 1, lean: 7 });
+}
+function bar13(t, k) {
+  const dm = S(t, 24.0, 18);
+  globe(t, k, dm);
+  // drum head ripples
+  const v = globeView(t);
+  const headY = sph(60 * D2R, 0, v, 1)[1];
+  for (const b of [24.5, 25.0, 25.5]) {
+    const d = t - b; if (d < 0 || d > 0.45) continue;
+    const r = GR * (0.15 + 0.85 * d / 0.45);
+    const ry = r * Math.abs(Math.sin(v.tiltX));
+    k.line(ell(CX, CY - 170 * Math.cos(v.tiltX) * dm + (1 - dm) * 0, r, ry, 80), { closed: true, acc: true, w: 2.4 });
+  }
+  // mascot hops on the head on every beat
+  let hop = 0;
+  for (const b of [24.5, 25.0, 25.5]) { const d = (t - (b - 0.3)) / 0.3; if (d > 0 && d < 1) hop = Math.sin(PI * d) * 70; }
+  const topY = L(CY - GR + 2, CY - 170 * Math.cos(v.tiltX), dm);
+  mascot(k, CX, topY - hop, { t, run: t < 24.2 ? 1 : 0.25, lean: t < 24.2 ? 7 : 0, arm: 58 });
+}
+function bar14(t, k) {
+  const fm = S(t, 26.0, 18);
+  const sweep = eIO(lin(t, 26.45, 26.85));
+  const x0 = CX - CL.w / 2 - 10, x1 = CX + CL.w / 2 + 10;
+  const tilt = globeView(t).tiltX;
+  if (t < 26.9) {
+    // drum silhouette -> slab
+    const sil = [];
+    const hT = 170 * Math.cos(tilt), ry = GR * Math.abs(Math.sin(tilt));
+    for (let i = 0; i < 160; i++) {
+      const a = TAU * i / 160, sx = Math.cos(a), sy = Math.sin(a);
+      const dy = sy < 0 ? -hT + ry * sy : hT + ry * sy;
+      const d = [CX + GR * sx, CY + dy];
+      const R = [CX + (CL.w / 2 + 10) * Math.sign(sx) * Math.min(1, Math.abs(sx) * 1.6), sy < 0 ? TOP0 - 6 : B0 + 6];
+      sil.push(P2(d, R, fm));
+    }
+    if (fm < 0.6) globe(t, k, 1);
+    const rightPart = sweep > 0 ? clipHalfX(sil, 1e5).filter(() => true) : sil;
+    k.scan([sil], { lit: 0.5 + 0.1 * drumFlash(t), litFn: sweep > 0 ? (x) => x < L(x0, x1, sweep) ? 0 : 0.55 : null });
+    k.line(sil, { closed: true, a: 1 - sweep });
+  }
+  const turn = j => TAU * S(t, 27.0 + j * 0.06, 14);
+  const xw = L(x0 - 200, x1 + 200, eIO(lin(t, 27.45, 27.95)));
+  for (let j = 0; j < 6; j++) {
+    const lx = CX + CL.xs[j];
+    if (t < 26.9 && lx - 140 > L(x0, x1, sweep)) continue;
+    k.big('CLAUDE'[j], lx, B0, CL.size, { sx: Math.cos(turn(j)), litFn: (x) => 0.5 + 0.45 * Math.exp(-Math.pow((x - xw) / 130, 2)) });
+  }
+  // mascot runs off left along the slab top
+  if (t < 26.6) {
+    const mx = CX - 1300 * eIn(lin(t, 25.95, 26.55));
+    const v = globeView(t);
+    const topY = L(CY - 170 * Math.cos(v.tiltX), TOP0 - 6, fm);
+    mascot(k, mx, topY, { t, run: t > 25.95 ? 1 : 0.25, lean: t > 25.95 ? 7 : 0 });
+  }
+}
+function bar15(t, k) {
+  k.big('CLAUDE', CX, B0, CL.size, {});
+  const rp = eOut(lin(t, 27.95, 28.35));
+  if (rp > 0) k.line([[150, RAIL0], [L(150, 1770, rp), RAIL0]]);
+  const ty = [lin(t, 29.05, 29.35), lin(t, 29.1, 29.45)];
+  smallLines(t, k, ty);
+  const e = lin(t, 28.45, 29.95), mx = L(-220, 1560, eOut(e));
+  const speed = 1780 * 10 * Math.log(2) * Math.pow(2, -10 * e) / 1.5;
+  const run = clamp(speed / 500);
+  if (t >= 28.4) mascot(k, mx, RAIL0, { t, run, lean: 7 * run });
+  k.text('CREATIVE DIRECTOR', 1560 - 150, RAIL0 - 16, { size: 24, weight: 700, track: 0.2, align: 'r', acc: true, chars: Math.round(17 * lin(t, 29.55, 29.9)) });
+}
+
+// ---------------------------------------------------------------- scene router
+function scene(t, k) {
+  if (t < 2) bar1(t, k);
+  else if (t < 4) bar2(t, k);
+  else if (t < 6) bar3(t, k);
+  else if (t < 8) bar4(t, k);
+  else if (t < 10) { if (k.kind === 'paper' || t < 9.55) bar5(t, k); else bar5(t, k); }
+  else if (t < 12) bar6(t, k);
+  else if (t < 14) bar7(t, k);
+  else if (t < 20) {
+    if (t < 14.0) bar7(t, k);
+    dashboard(t, k);
+    chartBarsMaybe(t, k);
+    cursor(t, k);
+  }
+  else if (t < 22) bar11(t, k);
+  else if (t < 24) bar12(t, k);
+  else if (t < 26) bar13(t, k);
+  else if (t < 28) bar14(t, k);
+  else bar15(t, k);
+  corner(t, k);
+}
+function chartBarsMaybe(t, k) { if (t >= 14.95) chartBars(t, k); }
+
+// ---------------------------------------------------------------- compositing
+function drawBg(k, g) {
+  const kind = k.kind;
+  if (kind === 'paper') g.drawImage(PAPER, 0, 0);
+  else { g.fillStyle = kind === 'blue' ? COL.blue : COL.black; g.fillRect(0, 0, W, H); }
+  const gc = kind === 'paper' ? '27,62,210' : kind === 'blue' ? '255,255,255' : '69,240,221';
+  for (let x = 0; x <= W; x += 60) { const major = ((x - CX) / 60) % 5 === 0; g.fillStyle = `rgba(${gc},${major ? 0.26 : 0.13})`; g.fillRect(x - 0.5, 0, 1, H); }
+  for (let y = 0; y <= H; y += 60) { const major = ((y - CY) / 60) % 5 === 0; g.fillStyle = `rgba(${gc},${major ? 0.26 : 0.13})`; g.fillRect(0, y - 0.5, W, 1); }
+}
+function renderInk(kind, t) {
+  const k = INK[kind], c = LAYER[kind], g = c.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over';
+  drawBg(k, g);
+  if (kind === 'paper') {
+    pg.setTransform(1, 0, 0, 1, 0, 0); pg.clearRect(0, 0, W, H);
+    k.g = pg; scene(t, k);
+    pg.globalCompositeOperation = 'destination-out'; pg.drawImage(TOOTH, 0, 0); pg.globalCompositeOperation = 'source-over';
+    g.globalCompositeOperation = 'multiply'; g.drawImage(PENC, 0, 0); g.globalCompositeOperation = 'source-over';
+  } else { k.g = g; scene(t, k); }
+  return c;
+}
+function regions(t) {
+  if (t < 9.55) return [['paper', null]];
+  if (t < 10) {
+    const R = HEX_D + 1400 * eIn(lin(t, 9.55, 10.0));
+    return [['paper', null], ['blue', g => { const h = hexPts(CX, CY, R); g.beginPath(); h.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.clip(); }]];
+  }
+  if (t < 18) return [['blue', null]];
+  if (t < 18.5) { const y = scanY(t, 18.0); return [['blue', null], ['holo', g => { g.beginPath(); g.rect(0, 0, W, y); g.clip(); }]]; }
+  if (t < 29.0) return [['holo', null]];
+  if (t < 29.45) { const y = scanY(t, 29.0); return [['holo', null], ['paper', g => { g.beginPath(); g.rect(0, 0, W, y); g.clip(); }]]; }
+  return [['paper', null]];
+}
+const scanY = (t, t0) => -6 + (H + 12) * eIO(lin(t, t0, t0 + 0.45));
+function renderFrame(tIn) {
+  const t = ((tIn % DUR) + DUR) % DUR;
+  SEED = Math.floor(t * 8); SID = 0;
+  main.setTransform(1, 0, 0, 1, 0, 0);
+  for (const [kind, clip] of regions(t)) {
+    SID = 0;
+    const c = renderInk(kind, t);
+    main.save(); if (clip) clip(main); main.drawImage(c, 0, 0); main.restore();
+  }
+  // the transition line itself
+  for (const t0 of [18.0, 29.0]) if (t >= t0 && t < t0 + 0.45) {
+    const y = scanY(t, t0);
+    main.fillStyle = COL.cyan; main.fillRect(0, y - 2.5, W, 5);
+    main.fillStyle = COL.white; main.fillRect(0, y - 0.75, W, 1.5);
+  }
+}
+window.renderFrame = renderFrame;
+window.ready = document.fonts.load('900 100px Geist').then(() => Promise.all([600, 700, 800].map(w => document.fonts.load(`${w} 24px Geist`)))).then(() => { init(); renderFrame(0); return true; });
+</script></body></html>
