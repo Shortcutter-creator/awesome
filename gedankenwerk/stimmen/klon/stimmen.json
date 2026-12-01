@@ -49,5 +49,10 @@
     "datei": "eigene_hook.wav",
     "ref_text": "Vierzig Millionen Euro sofort! Oder ein Euro pro Sekunde für ein Jahr? Kevin schnappt sich sofort die vierzig Millionen.",
     "label": "Eigene Stimme, energisch (Standard) · Referenz: Einstieg von stimme_original.wav, bleibt lokal"
+  },
+  "reel": {
+    "datei": "reel.wav",
+    "ref_text": "Gerade bauen alle KI-Reals mit Claude. Aber keiner zeigt dir, wie. Also zeig ich dir alles. Jeden Schritt für Reals wie dieses. Erstens. Du brauchst Claude. Nicht im Browser. Lad dir die Desktop-App runter, mit Claude Pro für rund 20 Euro im Monat. Zweitens. Hol dir meinen Ordner auf deinen Rechner. Darin landet später auch jedes fertige Real.",
+    "label": "Stimme aus dem Reel-Anhang (01.12.2026) · Referenz: ganze Aufnahme, 20 s (mit leiser Musik)"
   }
 }

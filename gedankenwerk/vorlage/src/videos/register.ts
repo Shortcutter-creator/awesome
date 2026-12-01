@@ -28,6 +28,8 @@ import * as v12 from "./2026-11-16-stau-aus-dem-nichts/Video";
 import * as c12 from "./2026-11-16-stau-aus-dem-nichts/Cover";
 import * as v13 from "./2026-11-30-fahrstuhl-spiegel/Video";
 import * as c13 from "./2026-11-30-fahrstuhl-spiegel/Cover";
+import * as v14 from "./2026-12-01-fastfood-farben/Video";
+import * as c14 from "./2026-12-01-fastfood-farben/Cover";
 
 export type Eintrag = { id: string; Video: React.FC; dauer: number; Cover?: React.FC };
 export const VIDEOS: Eintrag[] = [
@@ -45,4 +47,5 @@ export const VIDEOS: Eintrag[] = [
   { id: "2026-11-15-reissverschluss", Video: v11.Video, dauer: v11.DAUER, Cover: c11.Cover },
   { id: "2026-11-16-stau-aus-dem-nichts", Video: v12.Video, dauer: v12.DAUER, Cover: c12.Cover },
   { id: "2026-11-30-fahrstuhl-spiegel", Video: v13.Video, dauer: v13.DAUER, Cover: c13.Cover },
+  { id: "2026-12-01-fastfood-farben", Video: v14.Video, dauer: v14.DAUER, Cover: c14.Cover },
 ];
